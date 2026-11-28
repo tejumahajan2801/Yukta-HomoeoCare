@@ -95,18 +95,17 @@ Auxiliary Management:
 • Walk/stretch 20 mins daily.
 • Practice deep breathing; avoid triggers.`;
 
-// Safe Vite env reader (works in both Vite/Vercel and sandboxed previews)
-function getEnvVar(key) {
-  try {
-    return (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env[key]) || '';
-  } catch {
-    return '';
-  }
-}
-
+// Static Vite env reader — Vite requires literal dot notation (import.meta.env.VITE_*)
+// so production builds on Vercel statically inject the environment variables.
 function getSupabaseConfig() {
-  const envUrl = getEnvVar('VITE_SUPABASE_URL').trim().replace(/\/+$/, '');
-  const envKey = getEnvVar('VITE_SUPABASE_ANON_KEY').trim();
+  let envUrl = '';
+  let envKey = '';
+  try {
+    envUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
+    envKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
+  } catch {
+    // Fallback for non-Vite preview sandboxes
+  }
   if (envUrl && envKey) {
     return { url: envUrl, anonKey: envKey, source: 'env' };
   }
