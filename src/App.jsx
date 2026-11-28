@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   Leaf,
   Sparkles,
@@ -29,7 +29,16 @@ import {
   Phone,
   Check,
   Receipt,
-  Stethoscope
+  Stethoscope,
+  Lock,
+  Mail,
+  LogOut,
+  Cloud,
+  CloudOff,
+  RefreshCw,
+  Eye,
+  EyeOff,
+  ShieldCheck
 } from 'lucide-react';
 
 // ============================================================================
@@ -37,6 +46,9 @@ import {
 // ============================================================================
 
 const STORAGE_KEY = 'yukta_homoeocare_visits_v5';
+const AUTH_SESSION_KEY = 'yukta_homoeocare_supabase_session_v1';
+const MANUAL_SB_KEY = 'yukta_homoeocare_manual_sb_config_v1';
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const POTENCY_OPTIONS = ['Q', '3X', '6X', '12X', '30C', '200C', '1M', '10M', '50M', 'CM', 'LM1'];
 const FORM_OPTIONS = [
@@ -82,6 +94,224 @@ Auxiliary Management:
 • Sleep 7–8 hours regularly.
 • Walk/stretch 20 mins daily.
 • Practice deep breathing; avoid triggers.`;
+
+// Safe Vite env reader (works in both Vite/Vercel and sandboxed previews)
+function getEnvVar(key) {
+  try {
+    return (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env[key]) || '';
+  } catch {
+    return '';
+  }
+}
+
+function getSupabaseConfig() {
+  const envUrl = getEnvVar('VITE_SUPABASE_URL').trim().replace(/\/+$/, '');
+  const envKey = getEnvVar('VITE_SUPABASE_ANON_KEY').trim();
+  if (envUrl && envKey) {
+    return { url: envUrl, anonKey: envKey, source: 'env' };
+  }
+  try {
+    const saved = JSON.parse(localStorage.getItem(MANUAL_SB_KEY) || 'null');
+    if (saved?.url && saved?.anonKey) {
+      return {
+        url: String(saved.url).trim().replace(/\/+$/, ''),
+        anonKey: String(saved.anonKey).trim(),
+        source: 'manual'
+      };
+    }
+  } catch {
+    // Ignore parse errors
+  }
+  return { url: '', anonKey: '', source: 'none' };
+}
+
+// ============================================================================
+// LIGHTWEIGHT SUPABASE AUTH & CLOUD SYNC CLIENT (ZERO EXTRA DEPENDENCIES)
+// ============================================================================
+
+async function supabaseSignIn(config, email, password) {
+  const res = await fetch(`${config.url}/auth/v1/token?grant_type=password`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      apikey: config.anonKey
+    },
+    body: JSON.stringify({ email: email.trim(), password })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error_description || data?.msg || data?.message || 'Invalid email or password.');
+  }
+  return {
+    access_token: data.access_token,
+    refresh_token: data.refresh_token,
+    expires_at: data.expires_at || Math.floor(Date.now() / 1000) + (data.expires_in || 3600),
+    user: data.user
+  };
+}
+
+async function supabaseRefreshSession(config, refreshToken) {
+  const res = await fetch(`${config.url}/auth/v1/token?grant_type=refresh_token`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      apikey: config.anonKey
+    },
+    body: JSON.stringify({ refresh_token: refreshToken })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error('Session expired. Please sign in again.');
+  }
+  return {
+    access_token: data.access_token,
+    refresh_token: data.refresh_token,
+    expires_at: data.expires_at || Math.floor(Date.now() / 1000) + (data.expires_in || 3600),
+    user: data.user
+  };
+}
+
+async function supabaseSignOut(config, accessToken) {
+  if (!config?.url || !accessToken) return;
+  try {
+    await fetch(`${config.url}/auth/v1/logout`, {
+      method: 'POST',
+      headers: {
+        apikey: config.anonKey,
+        Authorization: `Bearer ${accessToken}`
+      }
+    });
+  } catch {
+    // Best-effort remote sign-out
+  }
+}
+
+function mapVisitToDbPayload(visit, doctorId) {
+  let visitIso = new Date().toISOString();
+  if (visit.preliminary?.dateTime) {
+    const parsed = new Date(visit.preliminary.dateTime);
+    if (!Number.isNaN(parsed.getTime())) {
+      visitIso = parsed.toISOString();
+    }
+  }
+  return {
+    doctor_id: doctorId,
+    patient_name: (visit.preliminary?.name || 'Unnamed Patient').trim(),
+    phone: visit.preliminary?.phone?.trim() || null,
+    dob: visit.preliminary?.dob || null,
+    visit_datetime: visitIso,
+    final_diagnosis: visit.finalDiagnosis?.trim() || null,
+    preliminary: visit.preliminary || {},
+    case_fields: visit.caseFields || {},
+    ai_analysis: visit.aiAnalysis || null,
+    prescriptions: visit.prescriptions || [],
+    regimen_advice: visit.regimenAdvice || '',
+    fees: visit.fees || {},
+    updated_at: new Date().toISOString()
+  };
+}
+
+function mapDbRowToVisit(row) {
+  const emptyPrelim = createEmptyPreliminary();
+  const emptyCase = createEmptyCaseFields();
+  return {
+    id: row.id,
+    savedAt: row.updated_at || row.created_at || row.visit_datetime || new Date().toISOString(),
+    preliminary: {
+      ...emptyPrelim,
+      ...(row.preliminary || {}),
+      name: row.preliminary?.name || row.patient_name || '',
+      phone: row.preliminary?.phone || row.phone || '',
+      dob: row.preliminary?.dob || row.dob || ''
+    },
+    caseFields: {
+      ...emptyCase,
+      ...(row.case_fields || {}),
+      thermals: {
+        ...emptyCase.thermals,
+        ...(row.case_fields?.thermals || {})
+      },
+      vitalData: {
+        ...emptyCase.vitalData,
+        ...(row.case_fields?.vitalData || {})
+      }
+    },
+    finalDiagnosis: row.final_diagnosis || '',
+    aiAnalysis: row.ai_analysis || null,
+    prescriptions: Array.isArray(row.prescriptions) ? row.prescriptions : [],
+    regimenAdvice: row.regimen_advice || DEFAULT_REGIMEN_ADVICE,
+    fees: row.fees || {}
+  };
+}
+
+async function supabaseFetchVisits(config, accessToken) {
+  const res = await fetch(
+    `${config.url}/rest/v1/clinic_visits?select=*&order=visit_datetime.desc`,
+    {
+      method: 'GET',
+      headers: {
+        apikey: config.anonKey,
+        Authorization: `Bearer ${accessToken}`
+      }
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.message || data?.hint || 'Failed to load clinic visits from Supabase.');
+  }
+  return Array.isArray(data) ? data.map(mapDbRowToVisit) : [];
+}
+
+async function supabaseSaveVisit(config, accessToken, doctorId, visit, existingId = null) {
+  const payload = mapVisitToDbPayload(visit, doctorId);
+  const isExistingUuid = existingId && UUID_REGEX.test(existingId);
+
+  const url = isExistingUuid
+    ? `${config.url}/rest/v1/clinic_visits?id=eq.${encodeURIComponent(existingId)}`
+    : `${config.url}/rest/v1/clinic_visits`;
+
+  const res = await fetch(url, {
+    method: isExistingUuid ? 'PATCH' : 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      apikey: config.anonKey,
+      Authorization: `Bearer ${accessToken}`,
+      Prefer: 'return=representation'
+    },
+    body: JSON.stringify(payload)
+  });
+
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.message || data?.details || 'Failed to save visit to Supabase.');
+  }
+  const savedRow = Array.isArray(data) ? data[0] : data;
+  return savedRow ? mapDbRowToVisit(savedRow) : visit;
+}
+
+async function supabaseDeleteVisit(config, accessToken, visitId) {
+  if (!UUID_REGEX.test(visitId)) return;
+  const res = await fetch(
+    `${config.url}/rest/v1/clinic_visits?id=eq.${encodeURIComponent(visitId)}`,
+    {
+      method: 'DELETE',
+      headers: {
+        apikey: config.anonKey,
+        Authorization: `Bearer ${accessToken}`
+      }
+    }
+  );
+  if (!res.ok) {
+    let errMsg = 'Failed to delete visit from Supabase.';
+    try {
+      const data = await res.json();
+      errMsg = data?.message || errMsg;
+    } catch {
+      // Ignore empty body
+    }
+    throw new Error(errMsg);
+  }
+}
 
 // Helper: current local date-time string for <input type="datetime-local">
 function getCurrentDateTimeLocal() {
@@ -199,7 +429,7 @@ function createEmptyFees() {
 }
 
 // ============================================================================
-// SAMPLE CASE & PRE-SEEDED LEDGER VISITS
+// SAMPLE CASE & PRE-SEEDED LEDGER VISITS (FOR LOCAL PREVIEW MODE)
 // ============================================================================
 
 function getSampleCaseData() {
@@ -340,11 +570,13 @@ function getPreSeededVisits() {
       preliminary: {
         name: 'Aarav Kulkarni',
         ageSex: '28 yrs / Male',
+        dob: '1998-03-12',
         occupation: 'Software Architect',
         address: 'Baner Road, Pune, Maharashtra',
         phone: '+91 98221 67410',
         dateTime: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString().slice(0, 16)
       },
+      finalDiagnosis: 'Migraine without Aura',
       caseFields: fields1,
       aiAnalysis: null,
       prescriptions: [
@@ -386,11 +618,13 @@ function getPreSeededVisits() {
       preliminary: {
         name: 'Meena Joshi',
         ageSex: '52 yrs / Female',
+        dob: '1974-09-21',
         occupation: 'School Principal',
         address: 'Aundh, Pune, Maharashtra',
         phone: '+91 97654 31892',
         dateTime: new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString().slice(0, 16)
       },
+      finalDiagnosis: 'Allergic Rhinitis',
       caseFields: fields2,
       aiAnalysis: null,
       prescriptions: [
@@ -430,7 +664,7 @@ function getPreSeededVisits() {
 }
 
 // ============================================================================
-// GEMINI API SERVICE — CASE TOTALITY, DIAGNOSIS & TOP 5 HMM SUGGESTIONS
+// GEMINI API SERVICE (CALLS SECURE /api/analyze ON VERCEL WITH FALLBACK)
 // ============================================================================
 
 async function fetchGeminiWithBackoff(_endpoint, payload, maxRetries = 2) {
@@ -451,9 +685,6 @@ async function fetchGeminiWithBackoff(_endpoint, payload, maxRetries = 2) {
 }
 
 async function analyzeCaseTotalityWithGemini(preliminary, caseFields, currentFinalDiagnosis = '') {
-  const apiKey = '';
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
-
   const prompt = `You are a senior classical homeopathic physician and Homoeopathic Materia Medica (HMM) expert (Boericke, Kent, Allen's Keynotes, Clarke).
 Analyze the following complete patient case taking record and return ONLY valid JSON with:
 1. "totality": an object with three string arrays:
@@ -484,7 +715,7 @@ CASE TAKING RECORD:
 ${JSON.stringify(caseFields, null, 2)}`;
 
   try {
-    const data = await fetchGeminiWithBackoff(endpoint, {
+    const data = await fetchGeminiWithBackoff('/api/analyze', {
       contents: [{ parts: [{ text: prompt }] }],
       generationConfig: {
         responseMimeType: 'application/json',
@@ -504,7 +735,7 @@ ${JSON.stringify(caseFields, null, 2)}`;
     }
     return parsed;
   } catch {
-    // Graceful local classical HMM & clinical synthesis fallback when API key/network is unavailable
+    // Graceful local classical HMM & clinical synthesis fallback when API/network is unavailable
     const combinedText = JSON.stringify(caseFields).toLowerCase();
     const isHot =
       combinedText.includes('hot') ||
@@ -638,7 +869,7 @@ Auxiliary Management:
 • 7–8 hours consistent nightly sleep.
 • 20 mins daily walking or stretching.
 • Daily breathing exercises for stress.
-• Avoid known environmental triggers.`;
+• Avoid known triggers.`;
 
     return {
       totality: {
@@ -783,9 +1014,6 @@ Auxiliary Management:
 }
 
 async function generateDiagnosisRegimenAdvice(finalDiagnosis, chiefComplaint = '') {
-  const apiKey = '';
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
-
   const prompt = `You are a clinical physician. Write ultra-short, precise, point-wise patient instructions containing ONLY Dietary Management and Auxiliary Management specifically tailored for:
 Final Diagnosis: ${finalDiagnosis}
 Chief Complaint context: ${chiefComplaint || 'N/A'}
@@ -798,7 +1026,7 @@ Rules:
 - Do NOT include generic homeopathic pill/medicine precautions (no onion, garlic, camphor, coffee gap, or touching pills).`;
 
   try {
-    const data = await fetchGeminiWithBackoff(endpoint, {
+    const data = await fetchGeminiWithBackoff('/api/analyze', {
       contents: [{ parts: [{ text: prompt }] }],
       generationConfig: { temperature: 0.3 }
     });
@@ -841,11 +1069,8 @@ function BottleCapIcon({ color = 'Red Cap', size = 34 }) {
         className="shrink-0"
         aria-label={meta.displayName}
       >
-        {/* Dropper Bulb */}
         <path d="M15.5 3.5C15.5 2.4 16.6 1.5 18 1.5C19.4 1.5 20.5 2.4 20.5 3.5V7H15.5V3.5Z" fill="#334155" />
-        {/* Dropper Collar */}
         <rect x="13" y="7" width="10" height="3.5" rx="1" fill="#0284C7" stroke="#0369A1" strokeWidth="0.8" />
-        {/* Bottle Shoulder & Transparent Body */}
         <path
           d="M14 10.5H22L24.5 14V31C24.5 32.65 23.15 34 21.5 34H14.5C12.85 34 11.5 32.65 11.5 31V14L14 10.5Z"
           fill="#E0F2FE"
@@ -853,15 +1078,12 @@ function BottleCapIcon({ color = 'Red Cap', size = 34 }) {
           stroke="#64748B"
           strokeWidth="1.2"
         />
-        {/* Amber/Liquid Level */}
         <path
           d="M12.3 20H23.7V30.8C23.7 32.1 22.7 33.1 21.4 33.1H14.6C13.3 33.1 12.3 32.1 12.3 30.8V20Z"
           fill="#BAE6FD"
           fillOpacity="0.85"
         />
-        {/* Internal Pipette Line */}
         <line x1="18" y1="11" x2="18" y2="28" stroke="#0369A1" strokeWidth="1" strokeDasharray="1.5 1" />
-        {/* Glass Shine */}
         <line x1="14" y1="15" x2="14" y2="30" stroke="#FFFFFF" strokeWidth="1.4" strokeLinecap="round" opacity="0.85" />
       </svg>
     );
@@ -878,22 +1100,9 @@ function BottleCapIcon({ color = 'Red Cap', size = 34 }) {
         className="shrink-0"
         aria-label={meta.displayName}
       >
-        {/* Folded Paper Packet */}
-        <rect
-          x="5"
-          y="9"
-          width="26"
-          height="19"
-          rx="2.5"
-          fill="#FFFBEB"
-          stroke="#D97706"
-          strokeWidth="1.3"
-        />
-        {/* Top Fold Flap */}
+        <rect x="5" y="9" width="26" height="19" rx="2.5" fill="#FFFBEB" stroke="#D97706" strokeWidth="1.3" />
         <path d="M5.5 10.5L18 19L30.5 10.5" stroke="#D97706" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
-        {/* Subtle Powder Mound Hint */}
         <path d="M12 24.5C14 21.5 22 21.5 24 24.5" fill="#FDE68A" opacity="0.7" />
-        {/* Fold Crease Lines */}
         <line x1="6" y1="27" x2="13.5" y2="20" stroke="#F59E0B" strokeWidth="0.9" opacity="0.7" />
         <line x1="30" y1="27" x2="22.5" y2="20" stroke="#F59E0B" strokeWidth="0.9" opacity="0.7" />
       </svg>
@@ -910,39 +1119,12 @@ function BottleCapIcon({ color = 'Red Cap', size = 34 }) {
       className="shrink-0"
       aria-label={meta.displayName}
     >
-      {/* Colored Plastic Cap */}
-      <rect
-        x="11"
-        y="2.5"
-        width="14"
-        height="7.5"
-        rx="2"
-        fill={capFill}
-        stroke={capStroke}
-        strokeWidth="1.2"
-      />
-      {/* Cap Grip Ridges */}
+      <rect x="11" y="2.5" width="14" height="7.5" rx="2" fill={capFill} stroke={capStroke} strokeWidth="1.2" />
       <line x1="14.5" y1="4" x2="14.5" y2="8.5" stroke={meta.id === 'White Cap' ? '#CBD5E1' : '#FFFFFF'} strokeWidth="0.8" opacity="0.55" />
       <line x1="18" y1="4" x2="18" y2="8.5" stroke={meta.id === 'White Cap' ? '#CBD5E1' : '#FFFFFF'} strokeWidth="0.8" opacity="0.55" />
       <line x1="21.5" y1="4" x2="21.5" y2="8.5" stroke={meta.id === 'White Cap' ? '#CBD5E1' : '#FFFFFF'} strokeWidth="0.8" opacity="0.55" />
-
-      {/* Bottle Neck */}
       <rect x="13" y="10" width="10" height="2.2" fill="#F1F5F9" stroke="#94A3B8" strokeWidth="1" />
-
-      {/* Transparent Plastic Vial Body */}
-      <rect
-        x="9.5"
-        y="12"
-        width="17"
-        height="21.5"
-        rx="3.5"
-        fill="#F8FAFC"
-        fillOpacity="0.88"
-        stroke="#94A3B8"
-        strokeWidth="1.25"
-      />
-
-      {/* Tiny White Homeopathic Globules Inside */}
+      <rect x="9.5" y="12" width="17" height="21.5" rx="3.5" fill="#F8FAFC" fillOpacity="0.88" stroke="#94A3B8" strokeWidth="1.25" />
       <circle cx="13.5" cy="29.5" r="2" fill="#FFFFFF" stroke="#CBD5E1" strokeWidth="0.8" />
       <circle cx="18" cy="30" r="2" fill="#FFFFFF" stroke="#CBD5E1" strokeWidth="0.8" />
       <circle cx="22.5" cy="29.5" r="2" fill="#FFFFFF" stroke="#CBD5E1" strokeWidth="0.8" />
@@ -953,8 +1135,6 @@ function BottleCapIcon({ color = 'Red Cap', size = 34 }) {
       <circle cx="22.5" cy="22.5" r="2" fill="#FFFFFF" stroke="#CBD5E1" strokeWidth="0.8" />
       <circle cx="15.8" cy="19.2" r="1.9" fill="#FFFFFF" stroke="#CBD5E1" strokeWidth="0.8" />
       <circle cx="20.2" cy="19.2" r="1.9" fill="#FFFFFF" stroke="#CBD5E1" strokeWidth="0.8" />
-
-      {/* Subtle Glass/Plastic Highlight */}
       <line x1="12" y1="14.5" x2="12" y2="31" stroke="#FFFFFF" strokeWidth="1.4" strokeLinecap="round" opacity="0.9" />
     </svg>
   );
@@ -1007,10 +1187,271 @@ function SectionCard({ title, subtitle, icon: Icon, isOpen, onToggle, children }
 }
 
 // ============================================================================
+// DOCTOR LOGIN SCREEN (SUPABASE AUTH + OPTIONAL LOCAL PREVIEW FALLBACK)
+// ============================================================================
+
+function DoctorLoginScreen({
+  supabaseConfig,
+  onLoginSuccess,
+  onEnterLocalMode,
+  onSaveManualConfig
+}) {
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [authError, setAuthError] = useState('');
+
+  // Optional manual Supabase config drawer (only shown if VITE_ env vars aren't set)
+  const [showManualSetup, setShowManualSetup] = useState(false);
+  const [manualUrl, setManualUrl] = useState(supabaseConfig.url || '');
+  const [manualKey, setManualKey] = useState(supabaseConfig.anonKey || '');
+
+  const isSupabaseReady = Boolean(supabaseConfig.url && supabaseConfig.anonKey);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+
+    let activeConfig = supabaseConfig;
+    if (!isSupabaseReady) {
+      if (manualUrl.trim() && manualKey.trim()) {
+        activeConfig = {
+          url: manualUrl.trim().replace(/\/+$/, ''),
+          anonKey: manualKey.trim(),
+          source: 'manual'
+        };
+        onSaveManualConfig(activeConfig);
+      } else {
+        setAuthError(
+          'Supabase environment variables (VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY) are not configured yet. Add them in Vercel or use Local Preview Mode below.'
+        );
+        return;
+      }
+    }
+
+    if (!email.trim() || !password) {
+      setAuthError('Please enter your clinic email and password.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const session = await supabaseSignIn(activeConfig, email, password);
+      onLoginSuccess(session, activeConfig);
+    } catch (err) {
+      setAuthError(err?.message || 'Sign-in failed. Please verify your credentials.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      className="min-h-screen font-sans-clinic antialiased text-[#231D2B] flex flex-col"
+      style={{
+        backgroundColor: '#FCF9FD',
+        backgroundImage:
+          'radial-gradient(ellipse 78% 40% at 12% -6%, rgba(131, 58, 180, 0.09), transparent 60%), radial-gradient(ellipse 72% 38% at 88% -8%, rgba(247, 119, 55, 0.08), transparent 60%)'
+      }}
+    >
+      <div className="h-1.5 w-full ig-gradient-strip" />
+
+      <div className="flex-1 flex items-center justify-center p-4 sm:p-6">
+        <div className="w-full max-w-md clinic-card overflow-hidden shadow-lg">
+          {/* Clinic Header Banner */}
+          <div className="px-6 pt-7 pb-5 text-center border-b border-[#EFE3F2] bg-[#FCF9FD]/80">
+            <div className="w-14 h-14 rounded-2xl ig-gradient-bg text-white flex items-center justify-center mx-auto shadow-md mb-3.5">
+              <Leaf className="w-7 h-7" />
+            </div>
+            <h1 className="text-2xl font-semibold font-serif-clinic text-[#231D2B] tracking-tight">
+              Yukta HomoeoCare
+            </h1>
+            <p className="text-xs sm:text-sm text-[#6E5E7E] mt-1">
+              Dr. Tejal Gopal Mahajan · BHMS MD Hom.(Sch)
+            </p>
+            <span className="inline-flex items-center mt-2.5 px-3 py-0.5 rounded-full text-[11px] font-medium bg-[#FBF3FC] text-[#A2328B] border border-[#E5CDE9]">
+              Timings: Evening 6:00 PM – 9:00 PM
+            </span>
+          </div>
+
+          {/* Login Form Body */}
+          <form onSubmit={handleSubmit} className="p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-[#C13584]" />
+                <h2 className="text-sm font-semibold font-serif-clinic text-[#231D2B]">
+                  Doctor Portal Sign In
+                </h2>
+              </div>
+              {isSupabaseReady ? (
+                <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#EEF7F2] text-[#2E7D5B] border border-[#C4E4D5]">
+                  <Cloud className="w-3 h-3" />
+                  Cloud Connected
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#FFF8EB] text-[#B4690E] border border-[#F6DFB5]">
+                  <CloudOff className="w-3 h-3" />
+                  Setup Pending
+                </span>
+              )}
+            </div>
+
+            {authError && (
+              <div className="p-3 rounded-lg bg-[#FEF2F4] border border-[#F6CCD4] text-xs text-[#B4384E] flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{authError}</span>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-medium text-[#3D314A] mb-1">
+                Doctor Email
+              </label>
+              <div className="relative">
+                <Mail className="w-4 h-4 text-[#9A8BA8] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="email"
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="dr.tejal@yuktahomoeocare.in"
+                  className="clinic-input pl-9 pr-3 py-2.5"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#3D314A] mb-1">
+                Password
+              </label>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-[#9A8BA8] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Enter your clinic password"
+                  className="clinic-input pl-9 pr-10 py-2.5"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#8E7D9E] hover:text-[#231D2B] cursor-pointer"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={isSubmitting}
+              className="ig-gradient-btn w-full py-2.5 px-4 rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-65"
+            >
+              {isSubmitting ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Signing In &amp; Syncing Clinic...</span>
+                </>
+              ) : (
+                <>
+                  <Lock className="w-4 h-4" />
+                  <span>Sign In to Clinic Cloud</span>
+                </>
+              )}
+            </button>
+
+            {/* Only shown when VITE_SUPABASE_URL / ANON_KEY are not yet configured (e.g., Canvas preview) */}
+            {!isSupabaseReady && (
+              <div className="pt-3 border-t border-[#F4EAF7] space-y-2.5">
+                <button
+                  type="button"
+                  onClick={onEnterLocalMode}
+                  className="w-full py-2 px-3 rounded-lg text-xs font-medium border border-[#E5CDE9] bg-[#FBF3FC] text-[#A2328B] hover:bg-[#F3E2F7] transition-colors cursor-pointer"
+                >
+                  Continue in Local Preview Mode (No Login Required)
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowManualSetup((prev) => !prev)}
+                  className="w-full text-[11px] text-[#7A6B89] hover:text-[#231D2B] underline cursor-pointer"
+                >
+                  {showManualSetup
+                    ? 'Hide manual Supabase credentials'
+                    : 'Or paste Supabase Project URL & Anon Key here'}
+                </button>
+
+                {showManualSetup && (
+                  <div className="p-3 rounded-lg bg-[#FCF9FD] border border-[#EFE3F2] space-y-2.5">
+                    <div>
+                      <label className="block text-[11px] font-medium text-[#6E5E7E] mb-1">
+                        Supabase Project URL
+                      </label>
+                      <input
+                        type="url"
+                        value={manualUrl}
+                        onChange={(e) => setManualUrl(e.target.value)}
+                        placeholder="https://xxxxx.supabase.co"
+                        className="clinic-input px-2.5 py-1.5 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-[#6E5E7E] mb-1">
+                        Supabase Anon Public Key
+                      </label>
+                      <input
+                        type="password"
+                        value={manualKey}
+                        onChange={(e) => setManualKey(e.target.value)}
+                        placeholder="eyJhbGciOiJIUzI1NiIs..."
+                        className="clinic-input px-2.5 py-1.5 text-xs"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <p className="text-[11px] text-center text-[#8E7D9E] pt-1">
+              Protected by Supabase Auth &amp; Row-Level Security (RLS). Patient records are
+              private to Dr. Tejal&apos;s account.
+            </p>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
 // MAIN APPLICATION COMPONENT
 // ============================================================================
 
 export default function App() {
+  // Supabase Auth & Cloud Sync State
+  const [supabaseConfig, setSupabaseConfig] = useState(getSupabaseConfig);
+  const [authSession, setAuthSession] = useState(() => {
+    try {
+      const raw = localStorage.getItem(AUTH_SESSION_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [isLocalMode, setIsLocalMode] = useState(false);
+  const [isCheckingSession, setIsCheckingSession] = useState(true);
+  const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+  const [isSavingVisit, setIsSavingVisit] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState(null);
+
+  const isCloudAuthenticated = Boolean(
+    supabaseConfig.url && supabaseConfig.anonKey && authSession?.access_token && authSession?.user?.id
+  );
+
   // Navigation Tab: 'new-case' | 'history'
   const [activeTab, setActiveTab] = useState('new-case');
 
@@ -1038,7 +1479,7 @@ export default function App() {
   const [aiError, setAiError] = useState('');
   const [recentlyAddedRemedy, setRecentlyAddedRemedy] = useState(null);
 
-  // Saved Visits Ledger (persisted in localStorage, pre-seeded with 2 visits)
+  // Saved Visits Ledger
   const [savedVisits, setSavedVisits] = useState(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
@@ -1058,7 +1499,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [ledgerFilter, setLedgerFilter] = useState('all'); // 'all' | 'pending'
 
-  // Modals & Toast Notification State (No alert() or confirm())
+  // Modals & Toast Notification State
   const [showClearModal, setShowClearModal] = useState(false);
   const [visitPendingDelete, setVisitPendingDelete] = useState(null);
   const [showPreviewModal, setShowPreviewModal] = useState(false);
@@ -1067,7 +1508,106 @@ export default function App() {
   const [includeFeeReceipt, setIncludeFeeReceipt] = useState(true);
   const [toast, setToast] = useState(null);
 
-  // Persist visits to localStorage
+  // Toast helper
+  const showToast = useCallback((message, type = 'success') => {
+    setToast({ message, type });
+    window.clearTimeout(window.__homeocareToastTimer);
+    window.__homeocareToastTimer = window.setTimeout(() => {
+      setToast(null);
+    }, 3400);
+  }, []);
+
+  // Helper: ensure valid (non-expired) Supabase access token
+  const getValidAccessToken = useCallback(async () => {
+    if (!supabaseConfig.url || !supabaseConfig.anonKey || !authSession) return null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (authSession.expires_at && authSession.expires_at - 60 > nowSec) {
+      return authSession.access_token;
+    }
+    if (!authSession.refresh_token) {
+      throw new Error('Session expired. Please sign in again.');
+    }
+    const refreshed = await supabaseRefreshSession(supabaseConfig, authSession.refresh_token);
+    setAuthSession(refreshed);
+    try {
+      localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(refreshed));
+    } catch {
+      // Ignore storage errors
+    }
+    return refreshed.access_token;
+  }, [supabaseConfig, authSession]);
+
+  // Sync visits from Supabase cloud
+  const syncVisitsFromCloud = useCallback(
+    async (sessionOverride = null, configOverride = null, silent = false) => {
+      const cfg = configOverride || supabaseConfig;
+      if (!cfg?.url || !cfg?.anonKey) return;
+
+      setIsSyncingCloud(true);
+      try {
+        const token = sessionOverride?.access_token || (await getValidAccessToken());
+        if (!token) return;
+        const cloudVisits = await supabaseFetchVisits(cfg, token);
+        setSavedVisits(cloudVisits);
+        setLastSyncedAt(new Date());
+        if (!silent) {
+          showToast(`Synced ${cloudVisits.length} patient visit(s) from Supabase Cloud`);
+        }
+      } catch (err) {
+        if (!silent) {
+          showToast(err?.message || 'Cloud sync failed. Please check your connection.', 'error');
+        }
+      } finally {
+        setIsSyncingCloud(false);
+      }
+    },
+    [supabaseConfig, getValidAccessToken, showToast]
+  );
+
+  // Restore & validate existing Supabase session on mount
+  useEffect(() => {
+    let cancelled = false;
+    async function verifySessionOnMount() {
+      if (!supabaseConfig.url || !supabaseConfig.anonKey) {
+        setIsCheckingSession(false);
+        return;
+      }
+      if (!authSession?.access_token) {
+        setIsCheckingSession(false);
+        return;
+      }
+      try {
+        const nowSec = Math.floor(Date.now() / 1000);
+        let activeSession = authSession;
+        if (authSession.expires_at && authSession.expires_at - 60 <= nowSec && authSession.refresh_token) {
+          activeSession = await supabaseRefreshSession(supabaseConfig, authSession.refresh_token);
+          if (!cancelled) {
+            setAuthSession(activeSession);
+            localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(activeSession));
+          }
+        }
+        if (!cancelled) {
+          await syncVisitsFromCloud(activeSession, supabaseConfig, true);
+        }
+      } catch {
+        if (!cancelled) {
+          setAuthSession(null);
+          localStorage.removeItem(AUTH_SESSION_KEY);
+        }
+      } finally {
+        if (!cancelled) {
+          setIsCheckingSession(false);
+        }
+      }
+    }
+    verifySessionOnMount();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Persist visits to localStorage as local backup
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(savedVisits));
@@ -1076,13 +1616,40 @@ export default function App() {
     }
   }, [savedVisits]);
 
-  // Toast helper
-  const showToast = (message, type = 'success') => {
-    setToast({ message, type });
-    window.clearTimeout(window.__homeocareToastTimer);
-    window.__homeocareToastTimer = window.setTimeout(() => {
-      setToast(null);
-    }, 3400);
+  const handleLoginSuccess = async (session, activeConfig) => {
+    setSupabaseConfig(activeConfig);
+    setAuthSession(session);
+    setIsLocalMode(false);
+    try {
+      localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(session));
+    } catch {
+      // Ignore
+    }
+    await syncVisitsFromCloud(session, activeConfig, true);
+    showToast(`Welcome back, Dr. Tejal! Cloud sync active.`);
+  };
+
+  const handleSaveManualConfig = (cfg) => {
+    setSupabaseConfig(cfg);
+    try {
+      localStorage.setItem(MANUAL_SB_KEY, JSON.stringify({ url: cfg.url, anonKey: cfg.anonKey }));
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (isCloudAuthenticated) {
+      await supabaseSignOut(supabaseConfig, authSession?.access_token);
+    }
+    setAuthSession(null);
+    setIsLocalMode(false);
+    setLastSyncedAt(null);
+    try {
+      localStorage.removeItem(AUTH_SESSION_KEY);
+    } catch {
+      // Ignore
+    }
   };
 
   // Auto-calculated Fee Totals
@@ -1095,7 +1662,7 @@ export default function App() {
     return { consultation, medicine, total, paid, balanceDue };
   }, [fees]);
 
-  // Ledger KPI Summary (4 Metrics: Total Visits, Total Billed, Total Collected, Pending Balance)
+  // Ledger KPI Summary (4 Metrics)
   const ledgerSummary = useMemo(() => {
     return savedVisits.reduce(
       (acc, v) => {
@@ -1329,7 +1896,7 @@ export default function App() {
     }
   });
 
-  const handleSaveVisit = () => {
+  const handleSaveVisit = async () => {
     if (!preliminary.name.trim()) {
       showToast('Please enter the Patient Name in Section A before saving.', 'error');
       setOpenSections((prev) => ({ ...prev, A: true }));
@@ -1338,13 +1905,48 @@ export default function App() {
 
     const visitRecord = buildCurrentVisitPayload();
 
+    // If signed into Supabase Cloud, save directly to PostgreSQL
+    if (isCloudAuthenticated) {
+      setIsSavingVisit(true);
+      try {
+        const token = await getValidAccessToken();
+        const savedCloudVisit = await supabaseSaveVisit(
+          supabaseConfig,
+          token,
+          authSession.user.id,
+          visitRecord,
+          editingVisitId
+        );
+        if (editingVisitId && UUID_REGEX.test(editingVisitId)) {
+          setSavedVisits((prev) =>
+            prev.map((v) => (v.id === editingVisitId ? savedCloudVisit : v))
+          );
+          showToast(`Updated ${savedCloudVisit.preliminary.name} in Supabase Cloud`);
+        } else {
+          setSavedVisits((prev) => [
+            savedCloudVisit,
+            ...prev.filter((v) => v.id !== editingVisitId)
+          ]);
+          setEditingVisitId(savedCloudVisit.id);
+          showToast(`Saved ${savedCloudVisit.preliminary.name} to Supabase Cloud`);
+        }
+        setLastSyncedAt(new Date());
+      } catch (err) {
+        showToast(err?.message || 'Cloud save failed. Please try again.', 'error');
+      } finally {
+        setIsSavingVisit(false);
+      }
+      return;
+    }
+
+    // Local Preview Mode save
     if (editingVisitId) {
       setSavedVisits((prev) => prev.map((v) => (v.id === editingVisitId ? visitRecord : v)));
-      showToast(`Updated visit record for ${visitRecord.preliminary.name}`);
+      showToast(`Updated visit record for ${visitRecord.preliminary.name} (Local)`);
     } else {
       setSavedVisits((prev) => [visitRecord, ...prev]);
       setEditingVisitId(visitRecord.id);
-      showToast(`Saved visit for ${visitRecord.preliminary.name} to Patient History & Fees`);
+      showToast(`Saved visit for ${visitRecord.preliminary.name} (Local)`);
     }
   };
 
@@ -1386,10 +1988,22 @@ export default function App() {
     showToast(`Loaded ${visit.preliminary?.name}'s case for editing`);
   };
 
-  const handleConfirmDeleteVisit = () => {
+  const handleConfirmDeleteVisit = async () => {
     if (!visitPendingDelete) return;
     const deletedId = visitPendingDelete.id;
     const deletedName = visitPendingDelete.preliminary?.name || 'patient';
+
+    if (isCloudAuthenticated && UUID_REGEX.test(deletedId)) {
+      try {
+        const token = await getValidAccessToken();
+        await supabaseDeleteVisit(supabaseConfig, token, deletedId);
+        setLastSyncedAt(new Date());
+      } catch (err) {
+        showToast(err?.message || 'Failed to delete record from Supabase Cloud.', 'error');
+        return;
+      }
+    }
+
     setSavedVisits((prev) => prev.filter((v) => v.id !== deletedId));
     if (editingVisitId === deletedId) {
       setEditingVisitId(null);
@@ -1412,7 +2026,130 @@ export default function App() {
   const activePrintData = previewVisitData || buildCurrentVisitPayload();
 
   // ==========================================================================
-  // RENDER
+  // SHARED THEME STYLES (USED ON BOTH LOGIN SCREEN & MAIN APP)
+  // ==========================================================================
+
+  const sharedStyles = (
+    <style>{`
+      @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Lora:ital,wght@0,500;0,600;0,700;1,500&display=swap');
+
+      .font-serif-clinic {
+        font-family: 'Lora', Georgia, Cambria, serif;
+      }
+      .font-sans-clinic {
+        font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      }
+      .ig-gradient-strip {
+        background: linear-gradient(135deg, #833AB4 0%, #C13584 35%, #E1306C 60%, #F77737 85%, #FCAF45 100%);
+      }
+      .ig-gradient-bg {
+        background: linear-gradient(135deg, #833AB4 0%, #C13584 35%, #E1306C 60%, #F77737 85%, #FCAF45 100%);
+      }
+      .ig-gradient-btn {
+        background: linear-gradient(135deg, #833AB4 0%, #C13584 35%, #E1306C 60%, #F77737 85%, #FCAF45 100%);
+        color: #FFFFFF;
+        box-shadow: 0 2px 10px -2px rgba(193, 53, 132, 0.34);
+        transition: filter 0.16s ease, transform 0.14s ease, box-shadow 0.16s ease;
+      }
+      .ig-gradient-btn:hover:not(:disabled) {
+        filter: brightness(1.06);
+        box-shadow: 0 4px 14px -2px rgba(193, 53, 132, 0.44);
+      }
+      .ig-gradient-btn:active:not(:disabled) {
+        transform: translateY(0.5px);
+      }
+      .clinic-card {
+        background-color: #FFFFFF;
+        border: 1px solid #EFE3F2;
+        border-radius: 0.75rem;
+        box-shadow: 0 2px 12px -4px rgba(131, 58, 180, 0.06);
+      }
+      .clinic-input {
+        width: 100%;
+        background-color: #FFFFFF;
+        border: 1px solid #E7D9EC;
+        color: #231D2B;
+        border-radius: 0.5rem;
+        font-size: 0.875rem;
+        line-height: 1.45;
+        transition: border-color 0.15s ease, box-shadow 0.15s ease;
+      }
+      .clinic-input::placeholder {
+        color: #9A8BA8;
+      }
+      .clinic-input:focus {
+        outline: none;
+        border-color: #C13584;
+        box-shadow: 0 0 0 3px rgba(193, 53, 132, 0.17);
+      }
+
+      @media print {
+        body * {
+          visibility: hidden;
+        }
+        #printable-prescription-sheet,
+        #printable-prescription-sheet * {
+          visibility: visible;
+        }
+        #printable-prescription-sheet {
+          position: absolute;
+          left: 0;
+          top: 0;
+          width: 100% !important;
+          max-width: 100% !important;
+          margin: 0 !important;
+          padding: 0 !important;
+          box-shadow: none !important;
+          border: none !important;
+          background: #FFFFFF !important;
+          color: #231D2B !important;
+          -webkit-print-color-adjust: exact;
+          print-color-adjust: exact;
+        }
+        .no-print {
+          display: none !important;
+        }
+        .print-page-break {
+          break-before: page !important;
+          page-break-before: always !important;
+        }
+      }
+    `}</style>
+  );
+
+  // Initial session check splash
+  if (isCheckingSession) {
+    return (
+      <div className="min-h-screen bg-[#FCF9FD] flex flex-col items-center justify-center gap-3 text-[#6E5E7E]">
+        {sharedStyles}
+        <div className="w-12 h-12 rounded-2xl ig-gradient-bg text-white flex items-center justify-center shadow-md">
+          <Leaf className="w-6 h-6" />
+        </div>
+        <div className="flex items-center gap-2 text-sm font-medium">
+          <Loader2 className="w-4 h-4 animate-spin text-[#C13584]" />
+          <span>Connecting to Yukta HomoeoCare Cloud...</span>
+        </div>
+      </div>
+    );
+  }
+
+  // Gate app behind Doctor Login Screen unless authenticated or explicitly in Local Preview Mode
+  if (!isCloudAuthenticated && !isLocalMode) {
+    return (
+      <>
+        {sharedStyles}
+        <DoctorLoginScreen
+          supabaseConfig={supabaseConfig}
+          onLoginSuccess={handleLoginSuccess}
+          onEnterLocalMode={() => setIsLocalMode(true)}
+          onSaveManualConfig={handleSaveManualConfig}
+        />
+      </>
+    );
+  }
+
+  // ==========================================================================
+  // RENDER MAIN CLINIC WORKSPACE
   // ==========================================================================
 
   return (
@@ -1424,92 +2161,7 @@ export default function App() {
           'radial-gradient(ellipse 78% 40% at 12% -6%, rgba(131, 58, 180, 0.07), transparent 60%), radial-gradient(ellipse 72% 38% at 88% -8%, rgba(247, 119, 55, 0.065), transparent 60%)'
       }}
     >
-      {/* Google Fonts + Instagram Shading Theme Utilities + Print CSS */}
-      <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Lora:ital,wght@0,500;0,600;0,700;1,500&display=swap');
-
-        .font-serif-clinic {
-          font-family: 'Lora', Georgia, Cambria, serif;
-        }
-        .font-sans-clinic {
-          font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-        }
-        .ig-gradient-strip {
-          background: linear-gradient(135deg, #833AB4 0%, #C13584 35%, #E1306C 60%, #F77737 85%, #FCAF45 100%);
-        }
-        .ig-gradient-bg {
-          background: linear-gradient(135deg, #833AB4 0%, #C13584 35%, #E1306C 60%, #F77737 85%, #FCAF45 100%);
-        }
-        .ig-gradient-btn {
-          background: linear-gradient(135deg, #833AB4 0%, #C13584 35%, #E1306C 60%, #F77737 85%, #FCAF45 100%);
-          color: #FFFFFF;
-          box-shadow: 0 2px 10px -2px rgba(193, 53, 132, 0.34);
-          transition: filter 0.16s ease, transform 0.14s ease, box-shadow 0.16s ease;
-        }
-        .ig-gradient-btn:hover:not(:disabled) {
-          filter: brightness(1.06);
-          box-shadow: 0 4px 14px -2px rgba(193, 53, 132, 0.44);
-        }
-        .ig-gradient-btn:active:not(:disabled) {
-          transform: translateY(0.5px);
-        }
-        .clinic-card {
-          background-color: #FFFFFF;
-          border: 1px solid #EFE3F2;
-          border-radius: 0.75rem;
-          box-shadow: 0 2px 12px -4px rgba(131, 58, 180, 0.06);
-        }
-        .clinic-input {
-          width: 100%;
-          background-color: #FFFFFF;
-          border: 1px solid #E7D9EC;
-          color: #231D2B;
-          border-radius: 0.5rem;
-          font-size: 0.875rem;
-          line-height: 1.45;
-          transition: border-color 0.15s ease, box-shadow 0.15s ease;
-        }
-        .clinic-input::placeholder {
-          color: #9A8BA8;
-        }
-        .clinic-input:focus {
-          outline: none;
-          border-color: #C13584;
-          box-shadow: 0 0 0 3px rgba(193, 53, 132, 0.17);
-        }
-
-        @media print {
-          body * {
-            visibility: hidden;
-          }
-          #printable-prescription-sheet,
-          #printable-prescription-sheet * {
-            visibility: visible;
-          }
-          #printable-prescription-sheet {
-            position: absolute;
-            left: 0;
-            top: 0;
-            width: 100% !important;
-            max-width: 100% !important;
-            margin: 0 !important;
-            padding: 0 !important;
-            box-shadow: none !important;
-            border: none !important;
-            background: #FFFFFF !important;
-            color: #231D2B !important;
-            -webkit-print-color-adjust: exact;
-            print-color-adjust: exact;
-          }
-          .no-print {
-            display: none !important;
-          }
-          .print-page-break {
-            break-before: page !important;
-            page-break-before: always !important;
-          }
-        }
-      `}</style>
+      {sharedStyles}
 
       {/* ====================================================================
           TOAST FEEDBACK BANNER
@@ -1538,7 +2190,6 @@ export default function App() {
           STICKY TOP NAVIGATION BAR (Unified Instagram-Shaded Clinical Theme)
          ==================================================================== */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-[#EFE3F2] no-print">
-        {/* 4px Full-Width Instagram Gradient Top Strip */}
         <div className="h-1 w-full ig-gradient-strip" />
 
         <div className="max-w-5xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
@@ -1548,9 +2199,29 @@ export default function App() {
               <Leaf className="w-5 h-5" />
             </div>
             <div>
-              <h1 className="text-lg sm:text-xl font-semibold font-serif-clinic tracking-tight text-[#231D2B] leading-tight">
-                Yukta HomoeoCare
-              </h1>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-lg sm:text-xl font-semibold font-serif-clinic tracking-tight text-[#231D2B] leading-tight">
+                  Yukta HomoeoCare
+                </h1>
+                {isCloudAuthenticated ? (
+                  <span
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#EEF7F2] text-[#2E7D5B] border border-[#C4E4D5]"
+                    title={
+                      lastSyncedAt
+                        ? `Last synced at ${lastSyncedAt.toLocaleTimeString('en-IN')}`
+                        : 'Synced with Supabase Cloud'
+                    }
+                  >
+                    <Cloud className="w-3 h-3" />
+                    <span>Cloud Synced</span>
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#FFF8EB] text-[#B4690E] border border-[#F6DFB5]">
+                    <CloudOff className="w-3 h-3" />
+                    <span>Local Mode</span>
+                  </span>
+                )}
+              </div>
               <p className="text-[11px] sm:text-xs text-[#6E5E7E]">
                 Dr. Tejal Gopal Mahajan · BHMS MD Hom.(Sch)
               </p>
@@ -1562,6 +2233,19 @@ export default function App() {
 
           {/* Quick Action Buttons */}
           <div className="flex flex-wrap items-center gap-2">
+            {isCloudAuthenticated && (
+              <button
+                type="button"
+                onClick={() => syncVisitsFromCloud(null, null, false)}
+                disabled={isSyncingCloud}
+                className="inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-medium rounded-lg border border-[#C4E4D5] bg-[#EEF7F2] text-[#2E7D5B] hover:bg-[#E1F2E9] transition-colors cursor-pointer disabled:opacity-60"
+                title="Refresh patient records from Supabase Cloud"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncingCloud ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">Sync</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleLoadSampleCase}
@@ -1588,52 +2272,70 @@ export default function App() {
               <Printer className="w-3.5 h-3.5" />
               <span>Preview / Print Prescription</span>
             </button>
+
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium rounded-lg border border-[#EFE3F2] bg-white text-[#7A6B89] hover:text-[#C23B52] hover:border-[#F5C6CE] hover:bg-[#FEF2F4] transition-colors cursor-pointer"
+              title={isCloudAuthenticated ? `Sign out (${authSession?.user?.email})` : 'Return to Doctor Login'}
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{isCloudAuthenticated ? 'Sign Out' : 'Login'}</span>
+            </button>
           </div>
         </div>
 
         {/* Main Navigation Tabs */}
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 flex items-center gap-6 border-t border-[#F4EAF7]">
-          <button
-            type="button"
-            onClick={() => setActiveTab('new-case')}
-            className={`relative py-2.5 text-xs sm:text-sm font-medium flex items-center gap-2 transition-colors cursor-pointer ${
-              activeTab === 'new-case' ? 'text-[#A53693]' : 'text-[#6E5E7E] hover:text-[#231D2B]'
-            }`}
-          >
-            <FileText className="w-4 h-4" />
-            <span>Case Taking &amp; Rx</span>
-            {editingVisitId && (
-              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#FEF2F4] text-[#D6455D] border border-[#F6CCD4]">
-                Editing
-              </span>
-            )}
-            {activeTab === 'new-case' && (
-              <span className="absolute bottom-0 left-0 right-0 h-[2.5px] rounded-full ig-gradient-strip" />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('history')}
-            className={`relative py-2.5 text-xs sm:text-sm font-medium flex items-center gap-2 transition-colors cursor-pointer ${
-              activeTab === 'history' ? 'text-[#A53693]' : 'text-[#6E5E7E] hover:text-[#231D2B]'
-            }`}
-          >
-            <History className="w-4 h-4" />
-            <span>Patient History &amp; Fees</span>
-            <span
-              className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${
-                activeTab === 'history'
-                  ? 'ig-gradient-bg text-white'
-                  : 'bg-[#F8EFF9] text-[#A2328B]'
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 flex items-center justify-between gap-4 border-t border-[#F4EAF7]">
+          <div className="flex items-center gap-6">
+            <button
+              type="button"
+              onClick={() => setActiveTab('new-case')}
+              className={`relative py-2.5 text-xs sm:text-sm font-medium flex items-center gap-2 transition-colors cursor-pointer ${
+                activeTab === 'new-case' ? 'text-[#A53693]' : 'text-[#6E5E7E] hover:text-[#231D2B]'
               }`}
             >
-              {savedVisits.length}
+              <FileText className="w-4 h-4" />
+              <span>Case Taking &amp; Rx</span>
+              {editingVisitId && (
+                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#FEF2F4] text-[#D6455D] border border-[#F6CCD4]">
+                  Editing
+                </span>
+              )}
+              {activeTab === 'new-case' && (
+                <span className="absolute bottom-0 left-0 right-0 h-[2.5px] rounded-full ig-gradient-strip" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('history')}
+              className={`relative py-2.5 text-xs sm:text-sm font-medium flex items-center gap-2 transition-colors cursor-pointer ${
+                activeTab === 'history' ? 'text-[#A53693]' : 'text-[#6E5E7E] hover:text-[#231D2B]'
+              }`}
+            >
+              <History className="w-4 h-4" />
+              <span>Patient History &amp; Fees</span>
+              <span
+                className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${
+                  activeTab === 'history'
+                    ? 'ig-gradient-bg text-white'
+                    : 'bg-[#F8EFF9] text-[#A2328B]'
+                }`}
+              >
+                {savedVisits.length}
+              </span>
+              {activeTab === 'history' && (
+                <span className="absolute bottom-0 left-0 right-0 h-[2.5px] rounded-full ig-gradient-strip" />
+              )}
+            </button>
+          </div>
+
+          {isCloudAuthenticated && authSession?.user?.email && (
+            <span className="hidden md:inline-block text-[11px] text-[#8E7D9E] truncate max-w-[220px]">
+              Signed in: <strong className="text-[#4F425C]">{authSession.user.email}</strong>
             </span>
-            {activeTab === 'history' && (
-              <span className="absolute bottom-0 left-0 right-0 h-[2.5px] rounded-full ig-gradient-strip" />
-            )}
-          </button>
+          )}
         </div>
       </header>
 
@@ -2219,10 +2921,8 @@ export default function App() {
 
           {/* ================================================================
               5. SECTION E: CASE TOTALITY, DIAGNOSIS & TOP 5 HMM REMEDIES
-                 (DIRECTLY AFTER SYSTEMIC EXAMINATION & BEFORE PRESCRIPTION)
              ================================================================ */}
           <section className="clinic-card overflow-hidden">
-            {/* Section E Header with Prominent Analyze CTA */}
             <div className="px-5 sm:px-6 py-4 border-b border-[#EFE3F2] bg-[#FCF9FD]/90 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="flex items-center gap-3 min-w-0">
                 <span className="w-9 h-9 rounded-xl ig-gradient-bg text-white flex items-center justify-center shrink-0 shadow-xs">
@@ -2259,7 +2959,6 @@ export default function App() {
               </button>
             </div>
 
-            {/* Section E Body */}
             <div className="p-5 sm:p-6 space-y-6">
               {aiError && (
                 <div className="p-3.5 rounded-lg bg-[#FEF2F4] border border-[#F6CCD4] text-xs sm:text-sm text-[#B4384E] flex items-start gap-2.5">
@@ -2268,9 +2967,9 @@ export default function App() {
                 </div>
               )}
 
-              {/* CLINICAL DIAGNOSIS: 2 SEPARATE COLUMNS (DIFFERENTIAL DIAGNOSIS | FINAL DIAGNOSIS) */}
+              {/* CLINICAL DIAGNOSIS: 2 SEPARATE COLUMNS */}
               <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
-                {/* Left Column: Differential Diagnosis based on added symptoms */}
+                {/* Left Column: Differential Diagnosis */}
                 <div className="md:col-span-7 p-4 rounded-xl bg-[#FCF9FD] border border-[#EFE3F2] flex flex-col justify-between space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
@@ -2432,7 +3131,6 @@ export default function App() {
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                      {/* Mental Generals */}
                       <div className="p-4 rounded-xl bg-[#FCF9FD] border border-[#EFE3F2] space-y-2">
                         <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#A2328B]">
                           <Brain className="w-3.5 h-3.5" />
@@ -2445,7 +3143,6 @@ export default function App() {
                         </ul>
                       </div>
 
-                      {/* Physical Generals */}
                       <div className="p-4 rounded-xl bg-[#FCF9FD] border border-[#EFE3F2] space-y-2">
                         <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#A2328B]">
                           <HeartPulse className="w-3.5 h-3.5" />
@@ -2458,7 +3155,6 @@ export default function App() {
                         </ul>
                       </div>
 
-                      {/* Particulars & Modalities */}
                       <div className="p-4 rounded-xl bg-[#FCF9FD] border border-[#EFE3F2] space-y-2">
                         <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#A2328B]">
                           <Activity className="w-3.5 h-3.5" />
@@ -2497,7 +3193,6 @@ export default function App() {
                             key={`${rem.name}_${idx}`}
                             className="p-4 rounded-xl bg-white border border-[#EFE3F2] hover:border-[#DFC4E6] transition-colors flex items-start gap-3.5 shadow-2xs"
                           >
-                            {/* Rank Badge */}
                             <div className="w-9 h-9 rounded-xl ig-gradient-bg text-white font-semibold font-serif-clinic text-sm flex items-center justify-center shrink-0 shadow-xs">
                               #{rem.rank || idx + 1}
                             </div>
@@ -2543,7 +3238,6 @@ export default function App() {
                                 </button>
                               </div>
 
-                              {/* Match Percentage Bar */}
                               <div className="mt-3">
                                 <div className="flex items-center justify-between text-[11px] text-[#7A6B89] mb-1">
                                   <span>Totality Match Score</span>
@@ -2557,7 +3251,6 @@ export default function App() {
                                 </div>
                               </div>
 
-                              {/* Concise Clinical Reasoning */}
                               <p className="mt-3 text-xs sm:text-[13px] text-[#4F425C] leading-relaxed">
                                 {rem.reasoning}
                               </p>
@@ -2594,7 +3287,6 @@ export default function App() {
             </div>
 
             <div className="p-5 sm:p-6 space-y-6">
-              {/* Dual-Copy Helper Banner */}
               <div className="p-3.5 rounded-xl bg-[#FBF3FC] border border-[#E5CDE9] text-xs text-[#5D426E] flex items-start gap-2.5">
                 <AlertCircle className="w-4 h-4 text-[#A2328B] shrink-0 mt-0.5" />
                 <p className="leading-relaxed">
@@ -2641,7 +3333,6 @@ export default function App() {
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                        {/* Bottle Cap Color Dropdown */}
                         <div className="sm:col-span-3">
                           <label className="block text-[11px] font-medium text-[#6E5E7E] mb-1">
                             Bottle Cap Color
@@ -2670,7 +3361,6 @@ export default function App() {
                           </div>
                         </div>
 
-                        {/* Remedy Name (Doctor's Record Only) */}
                         <div className="sm:col-span-4">
                           <label className="block text-[11px] font-medium text-[#6E5E7E] mb-1">
                             Remedy Name{' '}
@@ -2687,7 +3377,6 @@ export default function App() {
                           />
                         </div>
 
-                        {/* Potency */}
                         <div className="sm:col-span-2">
                           <label className="block text-[11px] font-medium text-[#6E5E7E] mb-1">
                             Potency
@@ -2707,7 +3396,6 @@ export default function App() {
                           </select>
                         </div>
 
-                        {/* Form */}
                         <div className="sm:col-span-3">
                           <label className="block text-[11px] font-medium text-[#6E5E7E] mb-1">
                             Form
@@ -2725,7 +3413,6 @@ export default function App() {
                           </select>
                         </div>
 
-                        {/* Dosage & Timing */}
                         <div className="sm:col-span-5">
                           <label className="block text-[11px] font-medium text-[#6E5E7E] mb-1">
                             Dosage &amp; Timing
@@ -2741,7 +3428,6 @@ export default function App() {
                           />
                         </div>
 
-                        {/* Duration */}
                         <div className="sm:col-span-2">
                           <label className="block text-[11px] font-medium text-[#6E5E7E] mb-1">
                             Duration
@@ -2757,7 +3443,6 @@ export default function App() {
                           />
                         </div>
 
-                        {/* Patient Note / Timing Hint */}
                         <div className="sm:col-span-5">
                           <label className="block text-[11px] font-medium text-[#6E5E7E] mb-1">
                             Patient Note / Timing Hint
@@ -2817,7 +3502,7 @@ export default function App() {
                     rows={4}
                     value={regimenAdvice}
                     onChange={(e) => setRegimenAdvice(e.target.value)}
-                    placeholder="Diagnosis-specific dietary guidelines and auxiliary management (lifestyle, rest, hydration, trigger care)..."
+                    placeholder="Diagnosis-specific dietary guidelines and auxiliary management..."
                     className="clinic-input px-3 py-2 text-xs sm:text-sm resize-y"
                   />
                 </div>
@@ -2941,12 +3626,28 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleSaveVisit}
-                  className="ig-gradient-btn inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium rounded-lg cursor-pointer"
+                  disabled={isSavingVisit}
+                  className="ig-gradient-btn inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium rounded-lg cursor-pointer disabled:opacity-65"
                 >
-                  <Save className="w-4 h-4" />
-                  <span>
-                    {editingVisitId ? 'Update Visit in History' : 'Save Visit to History'}
-                  </span>
+                  {isSavingVisit ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Saving to Cloud...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Save className="w-4 h-4" />
+                      <span>
+                        {editingVisitId
+                          ? isCloudAuthenticated
+                            ? 'Update Visit in Cloud'
+                            : 'Update Visit in History'
+                          : isCloudAuthenticated
+                            ? 'Save Visit to Cloud'
+                            : 'Save Visit to History'}
+                      </span>
+                    </>
+                  )}
                 </button>
 
                 <button
@@ -3077,7 +3778,9 @@ export default function App() {
                   {filteredVisits.length === 0 ? (
                     <tr>
                       <td colSpan={6} className="py-10 text-center text-[#7A6B89]">
-                        No patient visits match your search or filter.
+                        {savedVisits.length === 0
+                          ? 'No patient visits saved yet. Create your first case in "Case Taking & Rx".'
+                          : 'No patient visits match your search or filter.'}
                       </td>
                     </tr>
                   ) : (
@@ -3261,7 +3964,9 @@ export default function App() {
               <strong className="text-[#231D2B]">
                 {visitPendingDelete.preliminary?.name || 'this patient'}
               </strong>{' '}
-              from the Patient History &amp; Fees Ledger?
+              {isCloudAuthenticated
+                ? 'from your Supabase Cloud clinic database?'
+                : 'from the Patient History & Fees Ledger?'}
             </p>
             <div className="flex items-center justify-end gap-2.5 pt-2">
               <button
@@ -3289,9 +3994,7 @@ export default function App() {
       {showPreviewModal && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-6 overflow-y-auto">
           <div className="bg-white rounded-xl max-w-4xl w-full shadow-2xl border border-[#EFE3F2] overflow-hidden my-auto max-h-[92vh] flex flex-col">
-            {/* Modal Toolbar (Hidden when printing) */}
             <div className="px-5 py-3 ig-gradient-bg text-white flex flex-wrap items-center justify-between gap-3 shrink-0 no-print">
-              {/* 3-Way Dual-Copy Segmented Toggle */}
               <div className="inline-flex items-center p-1 rounded-lg bg-black/20 gap-1">
                 <button
                   type="button"
@@ -3360,19 +4063,15 @@ export default function App() {
               </div>
             </div>
 
-            {/* PRINTABLE PRESCRIPTION SHEET (Patient Copy / Doctor's Copy / Both) */}
             <div
               id="printable-prescription-sheet"
               className="overflow-y-auto bg-white text-[#231D2B]"
             >
-              {/* ============================================================
-                  1. PATIENT COPY (BOTTLE COLOR + DOSAGE ONLY — NO REMEDY NAMES)
-                 ============================================================ */}
+              {/* 1. PATIENT COPY */}
               {(printCopyMode === 'patient' || printCopyMode === 'both') && (
                 <div>
                   <div className="h-1.5 w-full ig-gradient-strip" />
                   <div className="p-6 sm:p-9 space-y-6">
-                    {/* Clinic Letterhead */}
                     <div className="pb-4 border-b border-[#EFE3F2] flex flex-wrap items-start justify-between gap-4">
                       <div>
                         <div className="flex items-center gap-2.5">
@@ -3411,7 +4110,6 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Patient Info Summary */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-2.5 p-3.5 rounded-lg bg-[#FCF9FD] border border-[#EFE3F2] text-xs">
                       <div>
                         <span className="text-[#7A6B89]">Patient Name: </span>
@@ -3444,7 +4142,6 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Visual Bottle Schedule Table (STRICTLY HIDES REMEDY NAME & POTENCY) */}
                     <div>
                       <div className="flex items-center gap-2 mb-2.5">
                         <span className="text-xl font-serif-clinic font-bold text-[#A53693]">
@@ -3510,7 +4207,6 @@ export default function App() {
                       </table>
                     </div>
 
-                    {/* Dietary & Auxiliary Management & Next Follow-up */}
                     <div className="p-3.5 rounded-lg bg-[#FCF9FD] border border-[#EFE3F2] space-y-2 text-xs">
                       <p className="font-semibold text-[#231D2B]">
                         Dietary &amp; Auxiliary Management:
@@ -3525,18 +4221,13 @@ export default function App() {
                             Next Follow-up Date:{' '}
                             {new Date(activePrintData.fees.nextFollowUp).toLocaleDateString(
                               'en-IN',
-                              {
-                                day: '2-digit',
-                                month: 'short',
-                                year: 'numeric'
-                              }
+                              { day: '2-digit', month: 'short', year: 'numeric' }
                             )}
                           </span>
                         </p>
                       )}
                     </div>
 
-                    {/* Optional Toggleable Fee Receipt Block */}
                     {includeFeeReceipt && (
                       <div className="p-4 rounded-lg border border-[#E5CDE9] bg-[#FCF9FD]/60 space-y-2 text-xs">
                         <div className="flex items-center justify-between border-b border-[#EFE3F2] pb-2">
@@ -3596,7 +4287,6 @@ export default function App() {
                       </div>
                     )}
 
-                    {/* Doctor Signature Footer */}
                     <div className="pt-6 flex justify-end">
                       <div className="text-center min-w-[210px]">
                         <div className="border-b border-[#9A8BA8] h-10 mb-1.5" />
@@ -3611,9 +4301,6 @@ export default function App() {
                 </div>
               )}
 
-              {/* ============================================================
-                  TEAR / PAGE-BREAK DIVIDER WHEN PRINTING BOTH COPIES
-                 ============================================================ */}
               {printCopyMode === 'both' && (
                 <div className="px-6 sm:px-9 py-3 no-print">
                   <div className="border-t-2 border-dashed border-[#D8BDE0] relative flex items-center justify-center">
@@ -3624,14 +4311,11 @@ export default function App() {
                 </div>
               )}
 
-              {/* ============================================================
-                  2. DOCTOR'S COPY (CONFIDENTIAL BOTTLE-TO-MEDICINE MAPPING)
-                 ============================================================ */}
+              {/* 2. DOCTOR'S COPY */}
               {(printCopyMode === 'doctor' || printCopyMode === 'both') && (
                 <div className={printCopyMode === 'both' ? 'print-page-break' : ''}>
                   <div className="h-1.5 w-full ig-gradient-strip" />
                   <div className="p-6 sm:p-9 space-y-6">
-                    {/* Confidential Clinic Header */}
                     <div className="pb-4 border-b border-[#EFE3F2] flex flex-wrap items-start justify-between gap-4">
                       <div>
                         <span className="inline-block mb-2 px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-[#FEF2F4] text-[#C23B52] border border-[#F5C6CE]">
@@ -3667,7 +4351,6 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Patient Demographics & Vitals */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-3.5 rounded-lg bg-[#FCF9FD] border border-[#EFE3F2] text-xs">
                       <div>
                         <span className="text-[#7A6B89]">Patient Name: </span>
@@ -3708,7 +4391,6 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Final Diagnosis & Chief Complaint Summary */}
                     {(activePrintData.finalDiagnosis?.trim() ||
                       activePrintData.caseFields?.chiefComplaint?.trim()) && (
                       <div className="text-xs px-3.5 py-2.5 rounded-lg border border-[#EFE3F2] bg-white space-y-1.5">
@@ -3731,7 +4413,6 @@ export default function App() {
                       </div>
                     )}
 
-                    {/* Detailed Bottle-to-Medicine Mapping Table */}
                     <div>
                       <div className="flex items-center gap-2 mb-2.5">
                         <span className="text-xl font-serif-clinic font-bold text-[#A53693]">
@@ -3801,7 +4482,6 @@ export default function App() {
                       </table>
                     </div>
 
-                    {/* Fee & Balance Breakdown (Always Shown on Doctor's Copy) */}
                     <div className="p-4 rounded-lg border border-[#E5CDE9] bg-[#FCF9FD]/70 space-y-2 text-xs">
                       <div className="flex items-center justify-between border-b border-[#EFE3F2] pb-2">
                         <span className="font-semibold font-serif-clinic text-sm text-[#231D2B]">
